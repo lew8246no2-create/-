@@ -289,7 +289,7 @@ if uploaded:
         if 'plan' in st.session_state and st.session_state.get('plan'):
             if st.session_state.get('analysis_summary'):
                 st.info(st.session_state['analysis_summary'])
-            st.subheader('전체 구간 분석 및 편집 판단')
+            st.subheader('전체 구간 분할 및 편집 방향 검토')
             if st.session_state.get('frames'):
                 st.caption('각 구간의 대표 프레임을 확인하고 직접 분류해 주세요. 이 모드는 화면 변화만 감지하며 장면 의미를 AI처럼 추측하지 않습니다.')
                 frame_cols = st.columns(3)
@@ -310,7 +310,7 @@ if uploaded:
                     "신뢰도": f'{seg.get("confidence", 0.5):.0%}',
                 })
             st.dataframe(rows, use_container_width=True, hide_index=True)
-            st.subheader('구간별 세부 검토 및 수정')
+            st.subheader('구간별 분류 및 편집 방향 지정')
             edited = []
             categories = ['플레이 중심', '예능 중심', '복합', '검토 필요']
             for i, seg in enumerate(st.session_state['plan']):
@@ -320,9 +320,9 @@ if uploaded:
                     start_sec = a.number_input('시작(초)', min_value=0.0, max_value=float(info['duration']), value=float(seg['start']), key=f'start_{i}')
                     end_sec = b.number_input('종료(초)', min_value=0.1, max_value=float(info['duration']), value=float(seg['end']), key=f'end_{i}')
                     category = d.selectbox('구간 분류', categories, index=categories.index(seg['style']), key=f'category_{i}')
-                    reason = st.text_area('AI 판단 근거', value=seg.get('reason', ''), key=f'reason_{i}')
-                    evidence = st.text_area('화면·음성 근거', value=seg.get('evidence', ''), key=f'evidence_{i}')
-                    direction = st.text_area('제안 편집 방향', value=seg.get('edit_direction', ''), key=f'direction_{i}')
+                    reason = st.text_area('판단 근거 / 검토 메모', value=seg.get('reason', ''), key=f'reason_{i}')
+                    evidence = st.text_area('화면 변화 분석 근거', value=seg.get('evidence', ''), key=f'evidence_{i}')
+                    direction = st.text_area('직접 지정할 편집 방향', value=seg.get('edit_direction', ''), key=f'direction_{i}')
                     intensity = st.selectbox('편집 강도', ['약', '중', '강'], index=['약','중','강'].index(seg.get('intensity','중')) if seg.get('intensity','중') in ['약','중','강'] else 1, key=f'intensity_{i}')
                     edited.append({**seg, 'start': start_sec, 'end': end_sec, 'style': category, 'reason': reason, 'evidence': evidence, 'edit_direction': direction, 'intensity': intensity})
             st.session_state['plan'] = edited
