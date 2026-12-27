@@ -238,12 +238,12 @@ def render_preview(source: str, plan: list[dict], destination: str):
         start = max(0.0, min(duration, float(seg["start"])))
         end = max(0.0, min(duration, float(seg["end"])))
         if end > start:
-            selected.append((start, end, style))
+            selected.append((start, end, style, seg.get("intensity", "중")))
 
     # Split at every edit boundary. For overlapping ranges, the stronger
     # entertainment treatment takes precedence over the gameplay treatment.
     boundaries = {0.0, duration}
-    for start, end, _ in selected:
+    for start, end, _, _ in selected:
         boundaries.add(start)
         boundaries.add(end)
     points = sorted(boundaries)
@@ -252,16 +252,20 @@ def render_preview(source: str, plan: list[dict], destination: str):
         if right - left < 0.01:
             continue
         mid = (left + right) / 2
-        active = [style for start, end, style in selected if start <= mid < end]
-        style = "예능형" if "예능형" in active else ("플레이 중심" if active else "기본 유지")
-        pieces.append((left, right, style))
+        active = [(style, intensity) for start, end, style, intensity in selected if start <= mid < end]
+        active_styles = [item[0] for item in active]
+        style = ("예능 중심" if "예능 중심" in active_styles or "예능형" in active_styles
+                 else ("플레이 중심" if "플레이 중심" in active_styles
+                       else ("복합" if "복합" in active_styles else "기본 유지")))
+        intensity = max((item[1] for item in active), key=lambda x: {"약": 0, "중": 1, "강": 2}.get(x, 1), default="중")
+        pieces.append((left, right, style, intensity))
 
     if not pieces:
         raise RuntimeError("렌더링할 영상 구간을 만들지 못했습니다.")
 
     filters = []
     labels = []
-    for i, (left, right, style) in enumerate(pieces):
+    for i, (left, right, style, intensity) in enumerate(pieces):
         label = f"v{i}"
         # Each segment is independently trimmed, then timestamps are reset so
         # the concat filter can join them without changing their original order.
@@ -269,8 +273,10 @@ def render_preview(source: str, plan: list[dict], destination: str):
             f"[0:v]trim=start={left:.6f}:end={right:.6f},"
             f"setpts=PTS-STARTPTS,"
         )
-        if style in ("플레이 중심", "예능형", "플레이 중심", "예능 중심", "복합"):
-            zoom = 1.10 if style == "플레이 중심" else (1.16 if style in ("예능형", "예능 중심") else 1.08)
+        if style in ("플레이 중심", "예능형", "예능 중심", "복합"):
+            strength = {"약": 0, "중": 1, "강": 2}.get(intensity, 1)
+            zoom_table = {"플레이 중심": (1.04, 1.08, 1.12), "예능형": (1.06, 1.12, 1.18), "예능 중심": (1.06, 1.12, 1.18), "복합": (1.03, 1.06, 1.09)}
+            zoom = zoom_table[style][strength]
             scaled_w = int(width * zoom)
             scaled_h = int(height * zoom)
             # H.264-friendly even dimensions; crop back to the source resolution.
