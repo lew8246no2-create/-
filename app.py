@@ -1,5 +1,5 @@
 from __future__ import annotations
-import base64, json, os, shutil, subprocess, tempfile
+import json, shutil, subprocess, tempfile
 from pathlib import Path
 import cv2
 import streamlit as st
@@ -67,171 +67,75 @@ def format_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def analyze_video_with_api(source: str, api_key: str, work_dir: str):
-    """Analyze sampled frames and transcribed original audio with the OpenAI API."""
-    try:
-        from openai import OpenAI
-    except ImportError as exc:
-        raise RuntimeError("OpenAI 패키지가 없습니다. requirements.txt 설치 후 다시 실행해 주세요.") from exc
-
-    client = OpenAI(api_key=api_key)
+def analyze_video_locally(source: str, work_dir: str):
+    """Offline timeline segmentation using visual-change heuristics; no external AI/API."""
     info = probe_video(source)
     duration = float(info["duration"])
-    if duration <= 0:
-        raise RuntimeError("영상 길이를 확인할 수 없습니다.")
-
-    # Sample the complete timeline, not only the beginning or a few representative frames.
-    interval = max(3.0, duration / 100.0)
-    sample_times = []
-    t = interval / 2
-    while t < duration and len(sample_times) < 120:
-        sample_times.append(t)
-        t += interval
-
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
-        raise RuntimeError("영상 프레임을 읽을 수 없습니다.")
-    image_parts = []
-    preview_frames = []
-    from PIL import Image
-    import io
-    for ts in sample_times:
-        cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000)
+        raise RuntimeError("영상을 열 수 없습니다.")
+
+    # Inspect one frame per second at low resolution to identify likely scene changes.
+    changes = []
+    previous = None
+    second = 0
+    while second < duration:
+        cap.set(cv2.CAP_PROP_POS_MSEC, second * 1000)
         ok, frame = cap.read()
-        if not ok:
-            continue
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        preview_frames.append((ts, rgb))
-        image = Image.fromarray(rgb)
-        image.thumbnail((768, 768))
-        buffer = io.BytesIO()
-        image.save(buffer, format="JPEG", quality=65, optimize=True)
-        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-        image_parts.append((ts, f"data:image/jpeg;base64,{encoded}"))
+        if ok:
+            small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            if previous is not None:
+                diff = cv2.absdiff(previous, gray)
+                score = float(diff.mean())
+                if score >= 24:
+                    changes.append((float(second), score))
+            previous = gray
+        second += 1
     cap.release()
-    if not image_parts:
-        raise RuntimeError("분석할 프레임을 추출하지 못했습니다.")
 
-    # Extract the original game/voice audio and transcribe in bounded chunks.
-    audio_dir = Path(work_dir) / "audio"
-    audio_dir.mkdir(parents=True, exist_ok=True)
-    audio_path = audio_dir / "audio.mp3"
-    if shutil.which("ffmpeg"):
-        cmd = ["ffmpeg", "-y", "-i", source, "-vn", "-ac", "1", "-ar", "16000",
-               "-b:a", "48k", str(audio_path)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError("오디오 추출 실패: " + (proc.stderr or "")[-2000:])
-    transcript_parts = []
-    if audio_path.exists() and audio_path.stat().st_size:
-        # 8-minute chunks stay comfortably below the transcription upload limit.
-        chunk_seconds = 480
-        chunk_count = max(1, int((duration + chunk_seconds - 1) // chunk_seconds))
-        for idx in range(chunk_count):
-            start = idx * chunk_seconds
-            chunk_path = audio_dir / f"chunk_{idx:03d}.mp3"
-            cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(chunk_seconds),
-                   "-i", str(audio_path), "-c", "copy", str(chunk_path)]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0 or not chunk_path.exists() or chunk_path.stat().st_size == 0:
-                continue
-            with chunk_path.open("rb") as audio_file:
-                transcription = client.audio.transcriptions.create(
-                    model="gpt-transcribe", file=audio_file
-                )
-            text_value = getattr(transcription, "text", "")
-            if text_value.strip():
-                transcript_parts.append(
-                    f"[{format_time(start)}–{format_time(min(duration, start + chunk_seconds))}] {text_value.strip()}"
-                )
-            chunk_path.unlink(missing_ok=True)
-    transcript = "\n".join(transcript_parts) or "(음성 전사 결과 없음)"
-    shutil.rmtree(audio_dir, ignore_errors=True)
+    # Avoid over-segmentation: accept scene-change candidates at least 5s apart,
+    # then add a maximum-duration boundary so the whole video remains reviewable.
+    boundaries = [0.0]
+    for ts, score in changes:
+        if ts - boundaries[-1] >= 5.0 and duration - ts >= 2.0:
+            boundaries.append(ts)
+    max_span = 30.0
+    expanded = [0.0]
+    for boundary in boundaries[1:]:
+        while boundary - expanded[-1] > max_span:
+            expanded.append(expanded[-1] + max_span)
+        expanded.append(boundary)
+    while duration - expanded[-1] > max_span:
+        expanded.append(expanded[-1] + max_span)
+    expanded.append(duration)
+    expanded = sorted(set(round(x, 2) for x in expanded if 0 <= x <= duration))
 
-    content = [{
-        "type": "input_text",
-        "text": (
-            "당신은 FPS 게임 유튜브 영상의 전문 편집 분석가입니다. "
-            "아래 타임스탬프가 붙은 영상 프레임은 영상 전체 시간축을 일정 간격으로 샘플링한 것입니다. "
-            "프레임과 음성 전사 내용을 함께 보고 시간순으로 구간을 분할하세요. "
-            "샘플 프레임만으로 확정할 수 없는 사건은 지어내지 말고 불확실성을 표시하세요. "
-            "모든 구간은 겹치지 않게 시간순으로 배열하고, 영상 시작부터 끝까지 빠짐없이 덮으세요. "
-            "너무 잘게 나누지 말고 장면의 목적/상황이 바뀌는 지점에서 나누세요. "
-            "각 구간에 category(플레이 중심/예능 중심/복합), start_seconds, end_seconds, "
-            "reason(판단 근거), evidence(화면/음성 근거), edit_direction(실행 가능한 편집 제안), "
-            "edit_intensity(약/중/강), confidence(0~1)를 포함하세요. "
-            "플레이 중심은 교전, 조준, 전술, 킬, 클러치, 긴장감 등 게임 플레이가 핵심인 경우입니다. "
-            "예능 중심은 말실수, 반응, 웃긴 상황, 당황, 상대와의 상호작용, 반전 등 재미가 핵심인 경우입니다. "
-            "복합은 두 요소가 함께 중요한 경우입니다. "
-            "편집 방향은 자막/BGM을 추가하지 않고 원본 게임 음성 및 효과음을 유지하는 전제에서 작성하세요. "
-            "플레이 구간은 불필요한 대기 축소, 교전 전후 맥락 보존, 핵심 순간 강조를 고려하고, "
-            "예능 구간은 반응의 원인과 결과를 보존하고 웃음의 타이밍을 해치지 않도록 제안하세요. "
-            "복합 구간은 상황에 따라 세부 구간 분할을 제안하세요. "
-            "반드시 JSON 객체 {segments:[...], overall_summary:\"...\"}로만 답하세요.\n\n"
-            f"영상 길이: {duration:.2f}초 ({format_time(duration)})\n"
-            f"음성 전사:\n{transcript[:30000]}\n\n"
-            "아래는 전체 영상에서 추출한 시간순 프레임입니다."
-        )
-    }]
-    for ts, data_url in image_parts:
-        content.append({"type": "input_text", "text": f"프레임 시각: {format_time(ts)} ({ts:.2f}초)"})
-        content.append({"type": "input_image", "image_url": data_url, "detail": "low"})
-
-    response = client.responses.create(
-        model="gpt-6.3-astra",
-        input=[{"role": "user", "content": content}],
-        text={"format": {"type": "json_object"}},
-        max_output_tokens=12000,
-    )
-    try:
-        payload = json.loads(response.output_text)
-    except Exception as exc:
-        raise RuntimeError("AI 분석 결과를 JSON으로 해석하지 못했습니다. 다시 분석해 주세요.") from exc
-
-    segments = payload.get("segments", [])
-    normalized = []
-    for seg in segments:
-        try:
-            start = max(0.0, min(duration, float(seg.get("start_seconds", 0))))
-            end = max(0.0, min(duration, float(seg.get("end_seconds", 0))))
-            if end <= start:
-                continue
-            category = seg.get("category", "복합")
-            if category not in ("플레이 중심", "예능 중심", "복합", "검토 필요"):
-                category = "복합"
-            normalized.append({
-                "start": round(start, 2), "end": round(end, 2),
-                "style": category, "reason": str(seg.get("reason", "")),
-                "evidence": str(seg.get("evidence", "")),
-                "edit_direction": str(seg.get("edit_direction", "")),
-                "intensity": str(seg.get("edit_intensity", "중")),
-                "confidence": max(0.0, min(1.0, float(seg.get("confidence", 0.5)))),
-            })
-        except (TypeError, ValueError):
+    segments = []
+    preview_frames = []
+    cap = cv2.VideoCapture(source)
+    for left, right in zip(expanded, expanded[1:]):
+        if right - left < 0.5:
             continue
-    normalized.sort(key=lambda x: x["start"])
-    if not normalized:
-        raise RuntimeError("AI가 유효한 편집 구간을 반환하지 않았습니다.")
-    # Mark any timeline gaps as review-required instead of inventing a scene label.
-    covered = []
-    cursor = 0.0
-    for seg in normalized:
-        if seg["start"] > cursor + 0.5:
-            covered.append({"start": round(cursor, 2), "end": round(seg["start"], 2), "style": "검토 필요",
-                            "reason": "AI 분석 결과에서 이 시간대의 장면 분류가 누락되어 자동 판단을 보류했습니다.",
-                            "evidence": "주변 구간의 분석 정보만으로 장면 내용을 단정하지 않았습니다.",
-                            "edit_direction": "원본을 유지하고 해당 구간을 직접 확인한 뒤 분류를 지정하세요.",
-                            "intensity": "약", "confidence": 0.0})
-        covered.append(seg)
-        cursor = max(cursor, seg["end"])
-    if cursor < duration - 0.5:
-        covered.append({"start": round(cursor, 2), "end": round(duration, 2), "style": "검토 필요",
-                        "reason": "영상 끝부분의 분류가 AI 분석 결과에서 누락되어 자동 판단을 보류했습니다.",
-                        "evidence": "마지막 분석 구간 이후의 근거가 부족합니다.",
-                        "edit_direction": "원본을 유지하고 마지막 구간을 직접 확인한 뒤 분류를 지정하세요.",
-                        "intensity": "약", "confidence": 0.0})
-    normalized = covered
-    return normalized, str(payload.get("overall_summary", "")), preview_frames, transcript
+        midpoint = (left + right) / 2
+        cap.set(cv2.CAP_PROP_POS_MSEC, midpoint * 1000)
+        ok, frame = cap.read()
+        if ok:
+            preview_frames.append((midpoint, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+        segments.append({
+            "start": round(left, 2),
+            "end": round(right, 2),
+            "style": "검토 필요",
+            "reason": "외부 AI를 사용하지 않는 로컬 분석입니다. 이 구간의 장면 의미는 자동 판정하지 않았습니다.",
+            "evidence": "초당 프레임의 화면 변화량으로 구간 경계를 추정했습니다. 플레이/예능 여부를 의미적으로 판별한 결과는 아닙니다.",
+            "edit_direction": "대표 프레임과 원본 영상을 확인한 뒤 플레이 중심 또는 예능 중심으로 직접 분류하세요.",
+            "intensity": "약",
+            "confidence": 0.0,
+        })
+    cap.release()
+    if not segments:
+        raise RuntimeError("분석 가능한 영상 구간을 만들지 못했습니다.")
+    return segments, "로컬 화면 변화 분석 완료. 외부 API 전송이나 유료 AI 호출은 없습니다.", preview_frames, ""
 
 
 def render_preview(source: str, plan: list[dict], destination: str):
@@ -368,24 +272,30 @@ if uploaded:
       try:
         info=probe_video(source)
         st.write(f"길이: {info['duration']:.1f}초 · 해상도: {info['width']}×{info['height']} · FPS: {info['fps']}")
-        api_key = st.text_input("OpenAI API 키", type="password", value=os.getenv("OPENAI_API_KEY", ""), help="API 키는 이 PC의 앱 실행 중에만 사용합니다. 코드나 GitHub에 저장하지 마세요.")
-        if st.button('AI로 영상 전체 분석', type='primary', disabled=not bool(api_key.strip())):
+        st.caption("오프라인 분석 모드: 외부 AI API·API 키·유료 호출 없이 이 PC에서 화면 변화 기반으로 구간을 나눕니다.")
+        if st.button('로컬에서 영상 구간 분석', type='primary'):
             try:
-                with st.spinner('영상 전체 프레임과 음성을 분석하고 있습니다. 영상 길이에 따라 시간이 걸릴 수 있습니다...'):
-                    segments, summary, frames, transcript = analyze_video_with_api(source, api_key.strip(), st.session_state['work_dir'])
+                with st.spinner('PC에서 영상 전체의 화면 변화를 분석하고 있습니다...'):
+                    segments, summary, frames, transcript = analyze_video_locally(source, st.session_state['work_dir'])
                 st.session_state['frames'] = frames
                 st.session_state['source'] = source
                 st.session_state['info'] = info
                 st.session_state['plan'] = segments
                 st.session_state['analysis_summary'] = summary
                 st.session_state['transcript'] = transcript
-                st.success(f'전체 영상 분석 완료: {len(segments)}개 구간')
+                st.success(f'로컬 분석 완료: {len(segments)}개 구간')
             except Exception as e:
-                st.error(f'AI 분석 실패: {e}')
+                st.error(f'로컬 분석 실패: {e}')
         if 'plan' in st.session_state and st.session_state.get('plan'):
             if st.session_state.get('analysis_summary'):
                 st.info(st.session_state['analysis_summary'])
             st.subheader('전체 구간 분석 및 편집 판단')
+            if st.session_state.get('frames'):
+                st.caption('각 구간의 대표 프레임을 확인하고 직접 분류해 주세요. 이 모드는 화면 변화만 감지하며 장면 의미를 AI처럼 추측하지 않습니다.')
+                frame_cols = st.columns(3)
+                for frame_index, (frame_time, frame_image) in enumerate(st.session_state['frames']):
+                    with frame_cols[frame_index % 3]:
+                        st.image(frame_image, caption=f'대표 프레임 {format_time(frame_time)}', use_container_width=True)
             rows = []
             for i, seg in enumerate(st.session_state['plan']):
                 rows.append({
@@ -440,4 +350,4 @@ if uploaded:
 else:
     st.markdown('#### 작업 순서')
     st.markdown('1. 컷편집이 완료된 영상 업로드\n2. 전체 영상의 대표 프레임 확인\n3. 구간별 스타일 지정 및 검토\n4. 1차 편집본 렌더링\n5. 수정 요청 반영 후 최종본 확정')
-    st.warning('AI는 전체 영상의 일정 간격 프레임과 원본 음성 전사를 함께 분석합니다. 샘플링 사이에만 나타난 짧은 장면은 놓칠 수 있으므로, 신뢰도가 낮거나 검토 필요로 표시된 구간은 원본을 직접 확인해 주세요.')
+    st.warning('이 버전은 외부 API를 사용하지 않습니다. 화면 변화 기반 구간 분할만 자동화하며, 플레이/예능 의미 분류와 편집 판단은 사용자가 직접 검토해야 합니다.')
