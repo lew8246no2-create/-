@@ -146,6 +146,7 @@ def analyze_video_with_api(source: str, api_key: str, work_dir: str):
                 )
             chunk_path.unlink(missing_ok=True)
     transcript = "\n".join(transcript_parts) or "(음성 전사 결과 없음)"
+    shutil.rmtree(audio_dir, ignore_errors=True)
 
     content = [{
         "type": "input_text",
@@ -196,7 +197,7 @@ def analyze_video_with_api(source: str, api_key: str, work_dir: str):
             if end <= start:
                 continue
             category = seg.get("category", "복합")
-            if category not in ("플레이 중심", "예능 중심", "복합"):
+            if category not in ("플레이 중심", "예능 중심", "복합", "검토 필요"):
                 category = "복합"
             normalized.append({
                 "start": round(start, 2), "end": round(end, 2),
@@ -211,6 +212,25 @@ def analyze_video_with_api(source: str, api_key: str, work_dir: str):
     normalized.sort(key=lambda x: x["start"])
     if not normalized:
         raise RuntimeError("AI가 유효한 편집 구간을 반환하지 않았습니다.")
+    # Mark any timeline gaps as review-required instead of inventing a scene label.
+    covered = []
+    cursor = 0.0
+    for seg in normalized:
+        if seg["start"] > cursor + 0.5:
+            covered.append({"start": round(cursor, 2), "end": round(seg["start"], 2), "style": "검토 필요",
+                            "reason": "AI 분석 결과에서 이 시간대의 장면 분류가 누락되어 자동 판단을 보류했습니다.",
+                            "evidence": "주변 구간의 분석 정보만으로 장면 내용을 단정하지 않았습니다.",
+                            "edit_direction": "원본을 유지하고 해당 구간을 직접 확인한 뒤 분류를 지정하세요.",
+                            "intensity": "약", "confidence": 0.0})
+        covered.append(seg)
+        cursor = max(cursor, seg["end"])
+    if cursor < duration - 0.5:
+        covered.append({"start": round(cursor, 2), "end": round(duration, 2), "style": "검토 필요",
+                        "reason": "영상 끝부분의 분류가 AI 분석 결과에서 누락되어 자동 판단을 보류했습니다.",
+                        "evidence": "마지막 분석 구간 이후의 근거가 부족합니다.",
+                        "edit_direction": "원본을 유지하고 마지막 구간을 직접 확인한 뒤 분류를 지정하세요.",
+                        "intensity": "약", "confidence": 0.0})
+    normalized = covered
     return normalized, str(payload.get("overall_summary", "")), preview_frames, transcript
 
 
@@ -382,7 +402,7 @@ if uploaded:
             st.dataframe(rows, use_container_width=True, hide_index=True)
             st.subheader('구간별 세부 검토 및 수정')
             edited = []
-            categories = ['플레이 중심', '예능 중심', '복합']
+            categories = ['플레이 중심', '예능 중심', '복합', '검토 필요']
             for i, seg in enumerate(st.session_state['plan']):
                 title_text = f"구간 {i+1} · {format_time(seg['start'])}–{format_time(seg['end'])} · {seg['style']}"
                 with st.expander(title_text, expanded=False):
@@ -420,4 +440,4 @@ if uploaded:
 else:
     st.markdown('#### 작업 순서')
     st.markdown('1. 컷편집이 완료된 영상 업로드\n2. 전체 영상의 대표 프레임 확인\n3. 구간별 스타일 지정 및 검토\n4. 1차 편집본 렌더링\n5. 수정 요청 반영 후 최종본 확정')
-    st.warning('현재는 초기 MVP입니다. 장면의 의미를 자동으로 완벽히 이해하는 모델은 아직 연결되지 않았으며, 분석 후보와 편집 방향을 확인·조정하는 방식으로 시작합니다.')
+    st.warning('AI는 전체 영상의 일정 간격 프레임과 원본 음성 전사를 함께 분석합니다. 샘플링 사이에만 나타난 짧은 장면은 놓칠 수 있으므로, 신뢰도가 낮거나 검토 필요로 표시된 구간은 원본을 직접 확인해 주세요.')
