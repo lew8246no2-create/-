@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, shutil, subprocess, tempfile
+import base64, json, os, shutil, subprocess, tempfile
 from pathlib import Path
 import cv2
 import streamlit as st
@@ -59,6 +59,161 @@ def sample_frames(path: str, duration: float, count: int = 12):
     cap.release()
     return frames
 
+
+def format_time(seconds: float) -> str:
+    total = max(0, int(round(float(seconds))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def analyze_video_with_api(source: str, api_key: str, work_dir: str):
+    """Analyze sampled frames and transcribed original audio with the OpenAI API."""
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError("OpenAI 패키지가 없습니다. requirements.txt 설치 후 다시 실행해 주세요.") from exc
+
+    client = OpenAI(api_key=api_key)
+    info = probe_video(source)
+    duration = float(info["duration"])
+    if duration <= 0:
+        raise RuntimeError("영상 길이를 확인할 수 없습니다.")
+
+    # Sample the complete timeline, not only the beginning or a few representative frames.
+    interval = max(3.0, duration / 100.0)
+    sample_times = []
+    t = interval / 2
+    while t < duration and len(sample_times) < 120:
+        sample_times.append(t)
+        t += interval
+
+    cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        raise RuntimeError("영상 프레임을 읽을 수 없습니다.")
+    image_parts = []
+    preview_frames = []
+    from PIL import Image
+    import io
+    for ts in sample_times:
+        cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000)
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        preview_frames.append((ts, rgb))
+        image = Image.fromarray(rgb)
+        image.thumbnail((768, 768))
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=65, optimize=True)
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        image_parts.append((ts, f"data:image/jpeg;base64,{encoded}"))
+    cap.release()
+    if not image_parts:
+        raise RuntimeError("분석할 프레임을 추출하지 못했습니다.")
+
+    # Extract the original game/voice audio and transcribe in bounded chunks.
+    audio_dir = Path(work_dir) / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    audio_path = audio_dir / "audio.mp3"
+    if shutil.which("ffmpeg"):
+        cmd = ["ffmpeg", "-y", "-i", source, "-vn", "-ac", "1", "-ar", "16000",
+               "-b:a", "48k", str(audio_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError("오디오 추출 실패: " + (proc.stderr or "")[-2000:])
+    transcript_parts = []
+    if audio_path.exists() and audio_path.stat().st_size:
+        # 8-minute chunks stay comfortably below the transcription upload limit.
+        chunk_seconds = 480
+        chunk_count = max(1, int((duration + chunk_seconds - 1) // chunk_seconds))
+        for idx in range(chunk_count):
+            start = idx * chunk_seconds
+            chunk_path = audio_dir / f"chunk_{idx:03d}.mp3"
+            cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(chunk_seconds),
+                   "-i", str(audio_path), "-c", "copy", str(chunk_path)]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0 or not chunk_path.exists() or chunk_path.stat().st_size == 0:
+                continue
+            with chunk_path.open("rb") as audio_file:
+                transcription = client.audio.transcriptions.create(
+                    model="gpt-transcribe", file=audio_file
+                )
+            text_value = getattr(transcription, "text", "")
+            if text_value.strip():
+                transcript_parts.append(
+                    f"[{format_time(start)}–{format_time(min(duration, start + chunk_seconds))}] {text_value.strip()}"
+                )
+            chunk_path.unlink(missing_ok=True)
+    transcript = "\n".join(transcript_parts) or "(음성 전사 결과 없음)"
+
+    content = [{
+        "type": "input_text",
+        "text": (
+            "당신은 FPS 게임 유튜브 영상의 전문 편집 분석가입니다. "
+            "아래 타임스탬프가 붙은 영상 프레임은 영상 전체 시간축을 일정 간격으로 샘플링한 것입니다. "
+            "프레임과 음성 전사 내용을 함께 보고 시간순으로 구간을 분할하세요. "
+            "샘플 프레임만으로 확정할 수 없는 사건은 지어내지 말고 불확실성을 표시하세요. "
+            "모든 구간은 겹치지 않게 시간순으로 배열하고, 영상 시작부터 끝까지 빠짐없이 덮으세요. "
+            "너무 잘게 나누지 말고 장면의 목적/상황이 바뀌는 지점에서 나누세요. "
+            "각 구간에 category(플레이 중심/예능 중심/복합), start_seconds, end_seconds, "
+            "reason(판단 근거), evidence(화면/음성 근거), edit_direction(실행 가능한 편집 제안), "
+            "edit_intensity(약/중/강), confidence(0~1)를 포함하세요. "
+            "플레이 중심은 교전, 조준, 전술, 킬, 클러치, 긴장감 등 게임 플레이가 핵심인 경우입니다. "
+            "예능 중심은 말실수, 반응, 웃긴 상황, 당황, 상대와의 상호작용, 반전 등 재미가 핵심인 경우입니다. "
+            "복합은 두 요소가 함께 중요한 경우입니다. "
+            "편집 방향은 자막/BGM을 추가하지 않고 원본 게임 음성 및 효과음을 유지하는 전제에서 작성하세요. "
+            "플레이 구간은 불필요한 대기 축소, 교전 전후 맥락 보존, 핵심 순간 강조를 고려하고, "
+            "예능 구간은 반응의 원인과 결과를 보존하고 웃음의 타이밍을 해치지 않도록 제안하세요. "
+            "복합 구간은 상황에 따라 세부 구간 분할을 제안하세요. "
+            "반드시 JSON 객체 {segments:[...], overall_summary:\"...\"}로만 답하세요.\n\n"
+            f"영상 길이: {duration:.2f}초 ({format_time(duration)})\n"
+            f"음성 전사:\n{transcript[:30000]}\n\n"
+            "아래는 전체 영상에서 추출한 시간순 프레임입니다."
+        )
+    }]
+    for ts, data_url in image_parts:
+        content.append({"type": "input_text", "text": f"프레임 시각: {format_time(ts)} ({ts:.2f}초)"})
+        content.append({"type": "input_image", "image_url": data_url, "detail": "low"})
+
+    response = client.responses.create(
+        model="gpt-6.3-astra",
+        input=[{"role": "user", "content": content}],
+        text={"format": {"type": "json_object"}},
+        max_output_tokens=12000,
+    )
+    try:
+        payload = json.loads(response.output_text)
+    except Exception as exc:
+        raise RuntimeError("AI 분석 결과를 JSON으로 해석하지 못했습니다. 다시 분석해 주세요.") from exc
+
+    segments = payload.get("segments", [])
+    normalized = []
+    for seg in segments:
+        try:
+            start = max(0.0, min(duration, float(seg.get("start_seconds", 0))))
+            end = max(0.0, min(duration, float(seg.get("end_seconds", 0))))
+            if end <= start:
+                continue
+            category = seg.get("category", "복합")
+            if category not in ("플레이 중심", "예능 중심", "복합"):
+                category = "복합"
+            normalized.append({
+                "start": round(start, 2), "end": round(end, 2),
+                "style": category, "reason": str(seg.get("reason", "")),
+                "evidence": str(seg.get("evidence", "")),
+                "edit_direction": str(seg.get("edit_direction", "")),
+                "intensity": str(seg.get("edit_intensity", "중")),
+                "confidence": max(0.0, min(1.0, float(seg.get("confidence", 0.5)))),
+            })
+        except (TypeError, ValueError):
+            continue
+    normalized.sort(key=lambda x: x["start"])
+    if not normalized:
+        raise RuntimeError("AI가 유효한 편집 구간을 반환하지 않았습니다.")
+    return normalized, str(payload.get("overall_summary", "")), preview_frames, transcript
+
+
 def render_preview(source: str, plan: list[dict], destination: str):
     """
     Render the approved time ranges as separate, timestamp-trimmed video segments.
@@ -78,7 +233,7 @@ def render_preview(source: str, plan: list[dict], destination: str):
     selected = []
     for seg in plan:
         style = seg.get("style", "기본 유지")
-        if style not in ("플레이 중심", "예능형"):
+        if style not in ("플레이 중심", "예능형", "예능 중심", "복합"):
             continue
         start = max(0.0, min(duration, float(seg["start"])))
         end = max(0.0, min(duration, float(seg["end"])))
@@ -114,8 +269,8 @@ def render_preview(source: str, plan: list[dict], destination: str):
             f"[0:v]trim=start={left:.6f}:end={right:.6f},"
             f"setpts=PTS-STARTPTS,"
         )
-        if style in ("플레이 중심", "예능형"):
-            zoom = 1.10 if style == "플레이 중심" else 1.16
+        if style in ("플레이 중심", "예능형", "플레이 중심", "예능 중심", "복합"):
+            zoom = 1.10 if style == "플레이 중심" else (1.16 if style in ("예능형", "예능 중심") else 1.08)
             scaled_w = int(width * zoom)
             scaled_h = int(height * zoom)
             # H.264-friendly even dimensions; crop back to the source resolution.
@@ -187,48 +342,74 @@ if uploaded:
       try:
         info=probe_video(source)
         st.write(f"길이: {info['duration']:.1f}초 · 해상도: {info['width']}×{info['height']} · FPS: {info['fps']}")
-        if st.button('전체 영상 분석 시작', type='primary'):
-            with st.spinner('대표 프레임을 추출하고 있습니다...'):
-                frames=sample_frames(source,info['duration'])
-            st.session_state['frames']=[(t, f) for t,f in frames]
-            st.session_state['source']=source
-            st.session_state['info']=info
-            st.session_state['plan']=[{'start':round(t,2),'end':round(min(t+8,info['duration']),2),'style':'기본 유지','reason':'검토 후 편집 방향 지정'} for t,_ in frames]
-        if 'frames' in st.session_state:
-            st.subheader('영상 대표 장면')
-            cols=st.columns(3)
-            for i,(t,frame) in enumerate(st.session_state['frames']):
-                with cols[i%3]:
-                    st.image(frame,caption=f'{t:.1f}초',use_container_width=True)
-            st.subheader('구간별 편집 방향 검토')
-            edited=[]
-            for i,seg in enumerate(st.session_state['plan']):
-                with st.expander(f"구간 {i+1}: {seg['start']}s – {seg['end']}s",expanded=(i==0)):
-                    a,b,c=st.columns(3)
-                    start=a.number_input('시작(초)',min_value=0.0,max_value=float(info['duration']),value=float(seg['start']),key=f'a{i}')
-                    end=b.number_input('종료(초)',min_value=0.1,max_value=float(info['duration']),value=float(seg['end']),key=f'b{i}')
-                    style=c.selectbox('편집 방향',['기본 유지','플레이 중심','예능형'],index=['기본 유지','플레이 중심','예능형'].index(seg['style']),key=f'c{i}')
-                    reason=st.text_input('판단 메모',value=seg['reason'],key=f'd{i}')
-                    edited.append({'start':start,'end':end,'style':style,'reason':reason})
-            st.session_state['plan']=edited
-            st.download_button('편집 계획 JSON 다운로드',json.dumps(edited,ensure_ascii=False,indent=2),file_name='edit_plan.json',mime='application/json')
-            if st.button('1차 편집본 렌더링'):
-                target=str(OUT_DIR/'first_pass.mp4')
-                work_dir = st.session_state.get('work_dir')
+        api_key = st.text_input("OpenAI API 키", type="password", value=os.getenv("OPENAI_API_KEY", ""), help="API 키는 이 PC의 앱 실행 중에만 사용합니다. 코드나 GitHub에 저장하지 마세요.")
+        if st.button('AI로 영상 전체 분석', type='primary', disabled=not bool(api_key.strip())):
+            try:
+                with st.spinner('영상 전체 프레임과 음성을 분석하고 있습니다. 영상 길이에 따라 시간이 걸릴 수 있습니다...'):
+                    segments, summary, frames, transcript = analyze_video_with_api(source, api_key.strip(), st.session_state['work_dir'])
+                st.session_state['frames'] = frames
+                st.session_state['source'] = source
+                st.session_state['info'] = info
+                st.session_state['plan'] = segments
+                st.session_state['analysis_summary'] = summary
+                st.session_state['transcript'] = transcript
+                st.success(f'전체 영상 분석 완료: {len(segments)}개 구간')
+            except Exception as e:
+                st.error(f'AI 분석 실패: {e}')
+        if 'plan' in st.session_state and st.session_state.get('plan'):
+            if st.session_state.get('analysis_summary'):
+                st.info(st.session_state['analysis_summary'])
+            st.subheader('전체 구간 분석 및 편집 판단')
+            rows = []
+            for i, seg in enumerate(st.session_state['plan']):
+                rows.append({
+                    "구간": i + 1,
+                    "시작": format_time(seg["start"]),
+                    "종료": format_time(seg["end"]),
+                    "분류": seg["style"],
+                    "판단 근거": seg.get("reason", ""),
+                    "화면·음성 근거": seg.get("evidence", ""),
+                    "편집 방향": seg.get("edit_direction", ""),
+                    "강도": seg.get("intensity", "중"),
+                    "신뢰도": f'{seg.get("confidence", 0.5):.0%}',
+                })
+            st.dataframe(rows, use_container_width=True, hide_index=True)
+            st.subheader('구간별 세부 검토 및 수정')
+            edited = []
+            categories = ['플레이 중심', '예능 중심', '복합']
+            for i, seg in enumerate(st.session_state['plan']):
+                title_text = f"구간 {i+1} · {format_time(seg['start'])}–{format_time(seg['end'])} · {seg['style']}"
+                with st.expander(title_text, expanded=False):
+                    a, b, d = st.columns(3)
+                    start_sec = a.number_input('시작(초)', min_value=0.0, max_value=float(info['duration']), value=float(seg['start']), key=f'start_{i}')
+                    end_sec = b.number_input('종료(초)', min_value=0.1, max_value=float(info['duration']), value=float(seg['end']), key=f'end_{i}')
+                    category = d.selectbox('구간 분류', categories, index=categories.index(seg['style']), key=f'category_{i}')
+                    reason = st.text_area('AI 판단 근거', value=seg.get('reason', ''), key=f'reason_{i}')
+                    evidence = st.text_area('화면·음성 근거', value=seg.get('evidence', ''), key=f'evidence_{i}')
+                    direction = st.text_area('제안 편집 방향', value=seg.get('edit_direction', ''), key=f'direction_{i}')
+                    intensity = st.selectbox('편집 강도', ['약', '중', '강'], index=['약','중','강'].index(seg.get('intensity','중')) if seg.get('intensity','중') in ['약','중','강'] else 1, key=f'intensity_{i}')
+                    edited.append({**seg, 'start': start_sec, 'end': end_sec, 'style': category, 'reason': reason, 'evidence': evidence, 'edit_direction': direction, 'intensity': intensity})
+            st.session_state['plan'] = edited
+            st.download_button('분석 및 편집 계획 JSON 다운로드', json.dumps(edited, ensure_ascii=False, indent=2), file_name='edit_plan.json', mime='application/json')
+            if st.button('검토한 방향으로 1차 편집본 렌더링', type='primary'):
+                target = str(OUT_DIR / 'first_pass.mp4')
                 try:
-                    with st.spinner('1차 편집본을 렌더링하고 있습니다...'):
-                        render_preview(st.session_state['source'],edited,target)
-                    st.session_state['rendered_upload_key'] = upload_key
-                    st.success('1차 편집본 생성 완료. 임시 원본과 작업 폴더를 정리했습니다.')
+                    with st.spinner('검토된 구간별 편집 방향으로 1차 편집본을 만들고 있습니다...'):
+                        render_preview(st.session_state['source'], edited, target)
+                    st.session_state['first_pass_ready'] = True
+                    st.success('1차 편집본 생성 완료. 아래 영상과 구간별 판단을 검토해 주세요. 원본 임시 파일은 수정 렌더링을 위해 보관 중입니다.')
                     st.video(target)
-                    st.download_button('1차 편집본 다운로드',Path(target).read_bytes(),file_name='first_pass.mp4',mime='video/mp4')
+                    st.download_button('1차 편집본 다운로드', Path(target).read_bytes(), file_name='first_pass.mp4', mime='video/mp4')
                 except Exception as e:
                     Path(target).unlink(missing_ok=True)
                     st.error(f'렌더링 실패: {e}')
-                finally:
-                    remove_work_dir(work_dir)
+            if st.session_state.get('first_pass_ready'):
+                st.warning('검토 후 수정이 필요하면 위 구간별 분류·시간·편집 방향을 변경하고 다시 렌더링하세요. 검토를 마치면 아래 버튼으로 원본 임시 파일을 정리할 수 있습니다.')
+                if st.button('검토 완료 및 원본 임시 파일 정리'):
+                    remove_work_dir(st.session_state.get('work_dir'))
                     st.session_state.pop('source', None)
                     st.session_state.pop('work_dir', None)
+                    st.success('작업용 원본과 분석 임시 파일을 삭제했습니다. output의 결과물은 보존됩니다.')
       except Exception as e: st.error(str(e))
 else:
     st.markdown('#### 작업 순서')
