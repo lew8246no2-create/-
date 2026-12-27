@@ -6,7 +6,37 @@ import streamlit as st
 
 APP_DIR = Path(__file__).parent
 OUT_DIR = APP_DIR / 'output'
+WORK_DIR = APP_DIR / '.work_temp'
 OUT_DIR.mkdir(exist_ok=True)
+WORK_DIR.mkdir(exist_ok=True)
+
+
+def remove_work_dir(path: str | Path | None):
+    if not path:
+        return
+    candidate = Path(path).resolve()
+    work_root = WORK_DIR.resolve()
+    try:
+        if candidate != work_root and work_root in candidate.parents:
+            shutil.rmtree(candidate, ignore_errors=True)
+    except (OSError, ValueError):
+        pass
+
+
+def clean_stale_work_dirs(max_age_hours: int = 24):
+    import time
+    cutoff = time.time() - max_age_hours * 3600
+    for item in WORK_DIR.iterdir():
+        try:
+            if item.is_dir() and item.stat().st_mtime < cutoff:
+                shutil.rmtree(item, ignore_errors=True)
+            elif item.is_file() and item.stat().st_mtime < cutoff:
+                item.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+clean_stale_work_dirs()
 
 def probe_video(path: str) -> dict:
     if not shutil.which('ffprobe'):
@@ -124,10 +154,37 @@ st.caption('컷편집 완료 영상 분석 → 구간별 편집 계획 → 1차 
 st.info('배경음악·자막을 추가하지 않습니다. 원본 오디오와 기존 컷 순서를 유지하는 것을 기본 원칙으로 합니다.')
 uploaded=st.file_uploader('컷편집이 완료된 영상 업로드', type=['mp4','mov','mkv','m4v'])
 if uploaded:
-    suffix=Path(uploaded.name).suffix or '.mp4'
-    with tempfile.NamedTemporaryFile(delete=False,suffix=suffix) as tmp:
-        tmp.write(uploaded.getbuffer()); source=tmp.name
-    try:
+    upload_key = f"{uploaded.name}:{uploaded.size}"
+    current_source = st.session_state.get('source')
+    rendered_key = st.session_state.get('rendered_upload_key')
+    if st.session_state.get('upload_key') != upload_key:
+        remove_work_dir(st.session_state.get('work_dir'))
+        for key in ('source', 'work_dir', 'frames', 'plan', 'rendered_upload_key'):
+            st.session_state.pop(key, None)
+        current_source = None
+        rendered_key = None
+        st.session_state['upload_key'] = upload_key
+    if current_source and Path(current_source).exists():
+        source = current_source
+    elif rendered_key == upload_key:
+        source = None
+    else:
+        suffix = Path(uploaded.name).suffix or '.mp4'
+        work_dir = Path(tempfile.mkdtemp(prefix='upload_', dir=WORK_DIR))
+        source_path = work_dir / f'input{suffix}'
+        with source_path.open('wb') as dst:
+            dst.write(uploaded.getbuffer())
+        source = str(source_path)
+        st.session_state['source'] = source
+        st.session_state['work_dir'] = str(work_dir)
+    if source is None:
+        st.success('렌더링 작업용 임시 파일은 정리되었습니다. 결과물은 output 폴더에 보관되어 있습니다.')
+        result_path = OUT_DIR / 'first_pass.mp4'
+        if result_path.exists():
+            st.video(str(result_path))
+            st.download_button('1차 편집본 다운로드', result_path.read_bytes(), file_name='first_pass.mp4', mime='video/mp4')
+    else:
+      try:
         info=probe_video(source)
         st.write(f"길이: {info['duration']:.1f}초 · 해상도: {info['width']}×{info['height']} · FPS: {info['fps']}")
         if st.button('전체 영상 분석 시작', type='primary'):
@@ -157,13 +214,21 @@ if uploaded:
             st.download_button('편집 계획 JSON 다운로드',json.dumps(edited,ensure_ascii=False,indent=2),file_name='edit_plan.json',mime='application/json')
             if st.button('1차 편집본 렌더링'):
                 target=str(OUT_DIR/'first_pass.mp4')
+                work_dir = st.session_state.get('work_dir')
                 try:
-                    with st.spinner('1차 편집본을 렌더링하고 있습니다...'): render_preview(st.session_state['source'],edited,target)
-                    st.success('1차 편집본 생성 완료. 확인 후 수정할 구간을 알려주세요.')
+                    with st.spinner('1차 편집본을 렌더링하고 있습니다...'):
+                        render_preview(st.session_state['source'],edited,target)
+                    st.session_state['rendered_upload_key'] = upload_key
+                    st.success('1차 편집본 생성 완료. 임시 원본과 작업 폴더를 정리했습니다.')
                     st.video(target)
                     st.download_button('1차 편집본 다운로드',Path(target).read_bytes(),file_name='first_pass.mp4',mime='video/mp4')
-                except Exception as e: st.error(f'렌더링 실패: {e}')
-    except Exception as e: st.error(str(e))
+                except Exception as e:
+                    st.error(f'렌더링 실패: {e}')
+                finally:
+                    remove_work_dir(work_dir)
+                    st.session_state.pop('source', None)
+                    st.session_state.pop('work_dir', None)
+      except Exception as e: st.error(str(e))
 else:
     st.markdown('#### 작업 순서')
     st.markdown('1. 컷편집이 완료된 영상 업로드\n2. 전체 영상의 대표 프레임 확인\n3. 구간별 스타일 지정 및 검토\n4. 1차 편집본 렌더링\n5. 수정 요청 반영 후 최종본 확정')
