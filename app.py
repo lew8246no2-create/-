@@ -30,23 +30,93 @@ def sample_frames(path: str, duration: float, count: int = 12):
     return frames
 
 def render_preview(source: str, plan: list[dict], destination: str):
-    # Initial safe renderer: preserve original audio and cuts; apply only approved scale/punch-in segments.
-    duration = probe_video(source)['duration']
-    filters=[]
+    """
+    Render the approved time ranges as separate, timestamp-trimmed video segments.
+    This avoids the invalid time-dependent scale expression used by the old renderer.
+    Original segment order and original audio are retained; no music or subtitles are added.
+    """
+    info = probe_video(source)
+    duration = float(info["duration"])
+    width = int(info["width"])
+    height = int(info["height"])
+    if duration <= 0 or width <= 0 or height <= 0:
+        raise RuntimeError("영상 길이 또는 해상도를 확인할 수 없습니다.")
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg를 찾을 수 없습니다. FFmpeg 설치 및 PATH 설정을 확인해 주세요.")
+
+    # Clamp and normalize the user's selected ranges.
+    selected = []
     for seg in plan:
-        if seg.get('style') not in ('플레이 중심','예능형'): continue
-        start=max(0,float(seg['start'])); end=min(duration,float(seg['end']))
-        if end<=start: continue
-        strength=1.10 if seg['style']=='플레이 중심' else 1.16
-        filters.append(f"between(t\\,{start:.3f}\\,{end:.3f})")
-    if not filters:
-        cmd=['ffmpeg','-y','-i',source,'-c:v','libx264','-preset','veryfast','-crf','20','-c:a','copy',destination]
-    else:
-        expr='+'.join(filters)
-        vf=f"scale=iw*1.16:ih*1.16,crop=iw/1.16:ih/1.16:iw/2:ih/2,scale=trunc(iw/({expr}*0.16+1)):trunc(ih/({expr}*0.16+1)),setsar=1"
-        # Render conservatively: no BGM, subtitles, or audio replacement.
-        cmd=['ffmpeg','-y','-i',source,'-vf',vf,'-c:v','libx264','-preset','veryfast','-crf','20','-c:a','copy',destination]
-    subprocess.run(cmd,check=True)
+        style = seg.get("style", "기본 유지")
+        if style not in ("플레이 중심", "예능형"):
+            continue
+        start = max(0.0, min(duration, float(seg["start"])))
+        end = max(0.0, min(duration, float(seg["end"])))
+        if end > start:
+            selected.append((start, end, style))
+
+    # Split at every edit boundary. For overlapping ranges, the stronger
+    # entertainment treatment takes precedence over the gameplay treatment.
+    boundaries = {0.0, duration}
+    for start, end, _ in selected:
+        boundaries.add(start)
+        boundaries.add(end)
+    points = sorted(boundaries)
+    pieces = []
+    for left, right in zip(points, points[1:]):
+        if right - left < 0.01:
+            continue
+        mid = (left + right) / 2
+        active = [style for start, end, style in selected if start <= mid < end]
+        style = "예능형" if "예능형" in active else ("플레이 중심" if active else "기본 유지")
+        pieces.append((left, right, style))
+
+    if not pieces:
+        raise RuntimeError("렌더링할 영상 구간을 만들지 못했습니다.")
+
+    filters = []
+    labels = []
+    for i, (left, right, style) in enumerate(pieces):
+        label = f"v{i}"
+        # Each segment is independently trimmed, then timestamps are reset so
+        # the concat filter can join them without changing their original order.
+        chain = (
+            f"[0:v]trim=start={left:.6f}:end={right:.6f},"
+            f"setpts=PTS-STARTPTS,"
+        )
+        if style in ("플레이 중심", "예능형"):
+            zoom = 1.10 if style == "플레이 중심" else 1.16
+            scaled_w = int(width * zoom)
+            scaled_h = int(height * zoom)
+            # H.264-friendly even dimensions; crop back to the source resolution.
+            scaled_w += scaled_w % 2
+            scaled_h += scaled_h % 2
+            chain += (
+                f"scale={scaled_w}:{scaled_h}:flags=lanczos,"
+                f"crop={width}:{height}:(iw-ow)/2:(ih-oh)/2,"
+            )
+        else:
+            chain += f"scale={width}:{height}:flags=lanczos,"
+        chain += f"setsar=1,format=yuv420p[{label}]"
+        filters.append(chain)
+        labels.append(f"[{label}]")
+
+    graph = ";".join(filters)
+    graph += ";" + "".join(labels) + f"concat=n={len(labels)}:v=1:a=0[vout]"
+    cmd = [
+        "ffmpeg", "-y", "-i", source,
+        "-filter_complex", graph,
+        "-map", "[vout]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        destination,
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        details = (exc.stderr or exc.stdout or str(exc))[-5000:]
+        raise RuntimeError(f"FFmpeg 렌더링 실패:\\n{details}") from exc
 
 st.set_page_config(page_title='Game Video Auto Editor', layout='wide')
 st.title('게임 영상 자동 편집기')
