@@ -223,6 +223,7 @@ if uploaded:
                     st.video(target)
                     st.download_button('1차 편집본 다운로드',Path(target).read_bytes(),file_name='first_pass.mp4',mime='video/mp4')
                 except Exception as e:
+                    Path(target).unlink(missing_ok=True)
                     st.error(f'렌더링 실패: {e}')
                 finally:
                     remove_work_dir(work_dir)
